@@ -315,6 +315,7 @@ def process_actions(
     compile_roots: T.Dict[int, T.Union[int, CompileCommandArgs]] = {}
 
     unseen_actions = set(a.primary_output_id for a in aquery_output.actions)
+    exec_config_ids = {c.id for c in aquery_output.configuration if c.is_tool}
 
     def increment_completed_actions() -> None:
         if progress is not None:
@@ -336,7 +337,12 @@ def process_actions(
         action = queue.get()
         direct_inputs, unexplored_actions = ag.explore_input_level(action, visited_depsets)
         for artifact in direct_inputs:  # direct sources and headers
-            if artifact.id in artifact_compile_roots:
+            stored_action_id = artifact_compile_roots.get(artifact.id)
+            if stored_action_id is not None:
+                stored_action = ag.action_for_artifact[stored_action_id]
+                if (stored_action.configuration_id in exec_config_ids and
+                        action.configuration_id not in exec_config_ids):
+                    artifact_compile_roots[artifact.id] = action.primary_output_id
                 continue
             artifact_compile_roots[artifact.id] = action.primary_output_id
 
@@ -348,15 +354,35 @@ def process_actions(
             queue.put(unexplored_action)
             increment_completed_actions()
 
-    # Now that we've explored all the actions, we can build the compile commands
-    for artifact_id, action_id in artifact_compile_roots.items():
+    # Now that we've explored all the actions, we can build the compile
+    # commands. We work to select commands based on actions in the target
+    # configuration where possible, but if any artifacts are built _only_ in an
+    # exec configuration, we still include it using that configuration.
+    exec_actions_by_artifact_id: T.Dict[int, int] = {}
+
+    # Helper to resolve the command for a given artifact and action.
+    def _resolve_command(artifact_id: int, action_id: int) -> CompileCommand:
         id_or_args: T.Union[int, CompileCommandArgs] = action_id
         while not isinstance(id_or_args, CompileCommandArgs):
             id_or_args = compile_roots[id_or_args]
-        yield CompileCommand(
+        return CompileCommand(
             path=ag.get_artifact_path(ag.artifacts[artifact_id]),
             args=id_or_args,
         )
+
+    for artifact_id, action_id in artifact_compile_roots.items():
+        action = ag.action_for_artifact[action_id]
+
+        if action.configuration_id in exec_config_ids:
+            exec_actions_by_artifact_id[artifact_id] = action_id
+        else:
+            yield _resolve_command(artifact_id, action_id)
+
+            if artifact_id in exec_actions_by_artifact_id:
+                del exec_actions_by_artifact_id[artifact_id]
+
+    for artifact_id, action_id in exec_actions_by_artifact_id.items():
+        yield _resolve_command(artifact_id, action_id)
 
     # NOTE(danny): There are some actions that aren't reachable from CppCompile actions.
     # We don't really care about these, but we aggregate them here for debugging purposes.
